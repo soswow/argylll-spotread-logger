@@ -64,7 +64,7 @@ python -m spotread_logger --mode telephoto --no-calibration --output spot.csv
 python -m spotread_logger --interval 10 --output ~/light.csv -- -a -H -s -v
 ```
 
-Ctrl-C sends `q` to `spotread` so the instrument is released. When `--serve` is on, that also closes the page.
+Ctrl-C sends `q` to `spotread` so the instrument is released. When `--serve` is on, that also closes the page and frees the port, so the logger can be started again straight away.
 
 ## Dashboard
 

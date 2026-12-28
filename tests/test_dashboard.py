@@ -161,6 +161,24 @@ def test_session_thread_can_publish_the_latest_reading() -> None:
         dashboard.close()
 
 
+def test_close_releases_the_port_while_a_page_was_connected() -> None:
+    dashboard = Dashboard(0, "readings.csv")
+    dashboard.start()
+    port = dashboard.bound_port
+    client = socket.create_connection(("127.0.0.1", port))
+    restarted = Dashboard(port, "readings.csv")
+    try:
+        client.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        client.recv(64)
+        dashboard.close()
+        restarted.start()
+        assert restarted.bound_port == port
+    finally:
+        client.close()
+        restarted.close()
+        dashboard.close()
+
+
 def test_a_taken_port_is_reported_before_the_server_runs() -> None:
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     holder.bind(("127.0.0.1", 0))

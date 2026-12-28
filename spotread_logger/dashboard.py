@@ -340,6 +340,9 @@ class Dashboard:
 
     async def _serve(self) -> None:
         listening = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # A browser that was connected leaves the port in TIME_WAIT. Without
+        # reuse, the next --serve on the same port fails with "Address already in use".
+        listening.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listening.bind((DASHBOARD_HOST, self._port))
             listening.listen(128)
