@@ -1,6 +1,6 @@
 # spotread-logger
 
-Polls a spectrometer or colorimeter through ArgyllCMS `spotread` and appends every reading to a CSV file, with a timestamp. With `--serve`, the same readings are also shown on a page on this computer. It has been used with an X-Rite ColorMunki. The parser reads `spotread`'s text, so another instrument that prints the same report can be logged the same way.
+Polls a spectrometer or colorimeter through ArgyllCMS `spotread` and appends every reading to a CSV file, with a timestamp. With `--serve`, the same readings are also shown on a page on this computer. The [`chart` command](#color-chart) guides you through a Spyder Checkr 24 color chart with the same instrument. The logger has been used with an X-Rite ColorMunki. The parser reads `spotread`'s text, so another instrument that prints the same report can be logged the same way.
 
 ![Latest reflectance reading: wavelength-colored spectrum, L*, and the value cards](docs/dashboard.jpg)
 
@@ -20,13 +20,14 @@ brew install argyll-cms
 
 That formula provides `spotread`. This project was developed against ArgyllCMS 3.5.0 installed that way.
 
-Run it from this directory. Python picks up the `spotread_logger` package on the path, so the project itself does not need to be installed. `pexpect` drives `spotread`. `aiohttp` serves the dashboard.
+Run it from this directory. Python picks up the `spotread_logger` package on the path, so the project itself does not need to be installed. `pexpect` drives `spotread`. `aiohttp` serves the dashboard and the chart page. `matplotlib` is only needed for `chart-plot`.
 
 ```bash
 cd spotread-logger
 python3 -m venv .venv
 source .venv/bin/activate
 pip install pexpect aiohttp
+pip install matplotlib  # optional, for chart-plot
 ```
 
 ## Use
@@ -79,6 +80,48 @@ Open the printed address, for example http://127.0.0.1:8080/. The spectrum fills
 
 The time of the latest reading is a clock time and an age, and the age keeps moving while the page is open. New readings arrive over a WebSocket. The page keeps only the latest one. If spotread aborts a sample, or comes back with no spectrum or color values, the page leaves the previous reading up and keeps counting toward the next one. Refreshing, or opening the address again, shows that same reading. If the connection drops, the page tries again.
 
+## Color chart
+
+`chart` measures a **Spyder Checkr 24 (post-2018)** in reflectance: 24 patches, three readings each, saved as JSON. It opens a page on this computer with the chart as a grid, and you take the readings with the instrument's own button. It is written for the ColorMunki: the page names its dial positions. Other charts have different patches and would need their own table in `spotread_logger/chart_patches.py`.
+
+![Chart page with the third patch active](docs/chart.jpg)
+
+```bash
+python -m spotread_logger chart
+python -m spotread_logger chart --output charts/spyder.json --port 8765
+```
+
+1. Open the printed address. Turn the dial to the calibration position and press **Calibrate**.
+2. Turn the dial to the surface position, place the instrument on patch 1 (Teal) and press **Start capture**. The grid is the card turned a quarter, so Teal to Brown is the top row.
+3. Press the instrument's button three times on each patch. The outlined patch is the current one, and the dots count its readings.
+4. After patch 24, press **Another run** to measure again without calibrating. Ctrl-C in the terminal ends the program and releases the instrument.
+
+**Reset** clears the current run and begins it again at patch 1, without calibrating. **Abort** stops `spotread` and starts it again, with a new calibration. If `spotread` closes by itself, for example because the cable came out, **Reconnect** starts it again.
+
+Two short notes mean a reading was saved, and a rising chime means the patch is done. A low tone means a reading was not counted, for example because the sensor was in the wrong position, and the page says why. Browsers keep a page silent until it is clicked, so click it once after a reload. If `spotread` wants a new calibration in the middle of a chart, the run carries on afterwards.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `-o, --output <file>` | `colorchecker-capture-<timestamp>.json` | File for the first run. It must not exist yet. Later runs add `-2`, `-3`, and so on. |
+| `--port <port>` | `8080` | Port for the page. |
+| `--no-prompt` | off | Calibrate as soon as `spotread` asks, without waiting for **Calibrate**. |
+| `--no-calibration` | off | Pass `-N`, as above. |
+| `--spotread`, `--timeout` | as above | The timeout covers connecting and calibrating. A reading can take as long as you like. |
+
+Every run has its own file, written after each reading, so a run you abort keeps what it had. `meta` holds the `spotread` command and the start and end times. Each entry in `patches` has the patch (number, name, cell on the card, approximate sRGB) and its `measurements`: `spectralValues` in percent from `wavelengthStartNm` to `wavelengthEndNm`, `xyz`, `labD50`, and the peak. This is the format of the earlier `colormunki-scripts`, and its files work with the commands below.
+
+### Export and plot
+
+```bash
+python -m spotread_logger chart-csv capture.json
+python -m spotread_logger chart-plot capture.json --patch teal
+python -m spotread_logger chart-plot capture.json --patch all
+```
+
+`chart-csv` writes one row per patch: `patch_number`, `patch_id`, `patch_name`, `chart_row`, `chart_col`, then the mean of its readings with one column per wavelength. Patches without readings are skipped. The default file is the JSON name with `.csv`.
+
+`chart-plot` writes a PNG. For one patch, given by number, id, or name, it has a line per reading. For `all` it has a line per patch, the mean of its readings, in the patch color. The default file is `<patch>-spectrum.png` or `all-patches-spectrum.png`, beside the JSON. Both commands take `--output`.
+
 ## License
 
 Copyright 2026 Aleksandr Motsjonov. Licensed under [GPL-3.0](LICENSE).
@@ -86,7 +129,9 @@ Copyright 2026 Aleksandr Motsjonov. Licensed under [GPL-3.0](LICENSE).
 ## Develop
 
 ```bash
-pip install aiohttp pytest ruff
+pip install pexpect aiohttp matplotlib pytest ruff
 pytest
 ruff check spotread_logger tests
 ```
+
+No instrument is needed. `tests/fake_spotread.py` stands in for `spotread` and prints the readings of a real chart from `tests/data`.

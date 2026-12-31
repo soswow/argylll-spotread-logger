@@ -34,7 +34,7 @@ class SpotreadSessionOptions:
     on_status: Callable[[str], None]
 
 
-class _StopController:
+class StopController:
     """First Ctrl-C asks spotread to quit. A second one kills the process."""
 
     def __init__(self, on_status: Callable[[str], None]) -> None:
@@ -44,12 +44,13 @@ class _StopController:
 
     def request(self, _signum: int, _frame: object) -> None:
         child = self.child
-        if child is None:
-            return
         if self.requested:
-            child.kill(signal.SIGKILL)
+            if child is not None:
+                child.kill(signal.SIGKILL)
             return
         self.requested = True
+        if child is None:
+            return
         self._on_status("stopping spotread")
         try:
             child.send("q")
@@ -57,7 +58,7 @@ class _StopController:
             child.kill(signal.SIGKILL)
 
 
-def _describe_instrument(instrument: InstrumentIdentity) -> str:
+def describe_instrument(instrument: InstrumentIdentity) -> str:
     parts = [
         instrument.instrument_type,
         None if instrument.serial_number is None else f"serial {instrument.serial_number}",
@@ -76,7 +77,7 @@ def _confirm_setup(options: SpotreadSessionOptions, message: str) -> None:
     input(f"{message}\n")
 
 
-def _sleep_until_stop(seconds: float, controller: _StopController) -> None:
+def _sleep_until_stop(seconds: float, controller: StopController) -> None:
     deadline = time.monotonic() + seconds
     while not controller.requested:
         remaining = deadline - time.monotonic()
@@ -97,11 +98,12 @@ def _expect(child: pexpect.spawn, patterns: list[str], timeout_seconds: float) -
     return index, before
 
 
-def run_spotread_session(
-    options: SpotreadSessionOptions,
-    on_reading: Callable[[SpotReading], None],
-) -> None:
-    """Drive spotread on a pseudo-terminal.
+def utc_timestamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def spawn_spotread(command: str, arguments: list[str], timeout_seconds: float) -> pexpect.spawn:
+    """Start spotread on a pseudo-terminal.
 
     spotread reads single keypresses, so a pipe is not enough. A wide terminal
     keeps a 106-sample spectrum on one line for the parser.
@@ -110,9 +112,9 @@ def run_spotread_session(
     environment.setdefault("TERM", "xterm-256color")
     try:
         child = pexpect.spawn(
-            options.command,
-            options.arguments,
-            timeout=options.reading_timeout_seconds,
+            command,
+            arguments,
+            timeout=timeout_seconds,
             encoding="utf-8",
             codec_errors="replace",
             dimensions=(40, 4000),
@@ -123,7 +125,28 @@ def run_spotread_session(
 
     # pexpect otherwise waits briefly before every key.
     child.delaybeforesend = 0
-    controller = _StopController(options.on_status)
+    return child
+
+
+def close_spotread(child: pexpect.spawn, quit_already_sent: bool) -> None:
+    """Ask spotread to quit so the instrument is released, then make sure it is gone."""
+    if child.isalive() and not quit_already_sent:
+        try:
+            child.send("q")
+        except OSError:
+            pass
+        time.sleep(0.3)
+    if child.isalive():
+        child.terminate(force=True)
+
+
+def run_spotread_session(
+    options: SpotreadSessionOptions,
+    on_reading: Callable[[SpotReading], None],
+) -> None:
+    """Calibrate if asked, then take a reading on a timer until Ctrl-C."""
+    child = spawn_spotread(options.command, options.arguments, options.reading_timeout_seconds)
+    controller = StopController(options.on_status)
     controller.child = child
     previous_sigint = signal.getsignal(signal.SIGINT)
     previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -137,7 +160,7 @@ def run_spotread_session(
             options.reading_timeout_seconds,
         )
         instrument = parse_instrument_identity(setup_before)
-        options.on_status(_describe_instrument(instrument))
+        options.on_status(describe_instrument(instrument))
         if setup_index == 0:
             _confirm_setup(
                 options,
@@ -160,11 +183,7 @@ def run_spotread_session(
                 options.on_status(ABORTED_READING_STATUS)
                 child.send(" ")
                 continue
-            timestamp = (
-                datetime.now(UTC)
-                .isoformat(timespec="milliseconds")
-                .replace("+00:00", "Z")
-            )
+            timestamp = utc_timestamp()
             reading = parse_spot_reading(
                 extract_reading_block(outcome_before),
                 timestamp,
@@ -184,11 +203,4 @@ def run_spotread_session(
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
         signal.signal(signal.SIGTERM, previous_sigterm)
-        if child.isalive() and not controller.requested:
-            try:
-                child.send("q")
-            except OSError:
-                pass
-            time.sleep(0.3)
-        if child.isalive():
-            child.terminate(force=True)
+        close_spotread(child, quit_already_sent=controller.requested)

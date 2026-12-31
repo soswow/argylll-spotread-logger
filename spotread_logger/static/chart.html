@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Color chart · Spotread logger</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  background: #101719;
+  color: #edf6f3;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+main { max-width: 1180px; margin: 0 auto; padding: 28px 28px 48px; }
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 24px;
+  margin-bottom: 10px;
+}
+h1 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; color: #a7bcb5; }
+.status { display: flex; align-items: center; gap: 7px; color: #c0d0cc; font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: #e6ac65; flex: none; }
+.live .dot { background: #74d5ad; }
+.offline .dot { background: #ee8181; }
+.headline {
+  margin: 0;
+  font-size: clamp(32px, 5vw, 52px);
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+}
+.detail { margin: 10px 0 0; min-height: 1.5em; color: #b7c9c3; font-size: 16px; line-height: 1.5; }
+.problem {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #3a2426;
+  border: 1px solid #6b3034;
+  color: #ffd0d0;
+  font-size: 15px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 12px 0 16px; }
+button {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px solid #405254;
+  background: transparent;
+  color: #edf6f3;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { background: #223033; }
+button.primary { background: #74d5ad; border-color: #74d5ad; color: #0d1a15; }
+button.primary:hover:not(:disabled) { background: #8be0bd; }
+button:disabled { opacity: 0.4; cursor: default; }
+button:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+.hint { color: #e6ac65; font-size: 13px; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  background: #182326;
+  border: 1px solid #2c3b3c;
+  border-radius: 18px;
+  padding: 16px;
+}
+.patch {
+  min-height: clamp(68px, 11.5vh, 128px);
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 0;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+.patch.active { outline: 3px solid #ffffff; outline-offset: 3px; }
+.patch-head { display: flex; justify-content: space-between; gap: 6px; font-size: 13px; }
+.patch-name { font-weight: 600; line-height: 1.2; overflow-wrap: anywhere; }
+.patch-foot { display: flex; justify-content: space-between; align-items: center; min-height: 18px; }
+.dots { display: flex; gap: 5px; }
+.dots span { width: 11px; height: 11px; border-radius: 50%; border: 1.5px solid currentColor; }
+.dots span.done { background: currentColor; }
+.check { font-size: 16px; font-weight: 700; line-height: 1; }
+.output { margin: 12px 4px 0; color: #91a8a0; font-size: 13px; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  main { padding: 16px 12px 32px; }
+  .grid { gap: 5px; padding: 8px; }
+  .patch { padding: 6px; }
+  .patch-head { font-size: 10px; flex-direction: column-reverse; gap: 2px; }
+  .dots { gap: 3px; }
+  .dots span { width: 8px; height: 8px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Spyder Checkr 24</h1>
+    <div id="status" class="status"><span class="dot"></span><span id="status-text">Connecting…</span></div>
+  </header>
+  <p class="headline" id="headline" aria-live="polite">Connecting…</p>
+  <p class="detail" id="detail"></p>
+  <div class="actions">
+    <button type="button" class="primary" data-action="calibrate">Calibrate</button>
+    <button type="button" class="primary" data-action="start">Start capture</button>
+    <button type="button" class="primary" data-action="reconnect">Reconnect</button>
+    <button type="button" data-action="reset" title="Clear this run and begin at patch 1">Reset</button>
+    <button type="button" data-action="abort" title="Stop spotread and start it again">Abort</button>
+    <span class="hint" id="sound-hint" hidden>Click anywhere to turn the sounds on.</span>
+  </div>
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <section class="grid" id="grid" aria-label="Chart patches"></section>
+  <p class="output" id="output" hidden></p>
+</main>
+<script>
+"use strict";
+
+// Frequency in Hz, length in ms, loudness.
+const SOUNDS = {
+  calibration_done: [[880, 120, 0.1]],
+  reading_ok: [[660, 55, 0.07], [990, 70, 0.08]],
+  patch_done: [[523, 140, 0.09], [659, 140, 0.09], [784, 220, 0.1]],
+  error: [[140, 320, 0.12]],
+  session_done: [[784, 120, 0.08], [988, 120, 0.08], [1175, 220, 0.09]],
+};
+const SOUND_GAP_MS = 35;
+// These are shown only when they can be used. Reset and Abort stay in place.
+const CHANGING_ACTIONS = new Set(["calibrate", "start", "reconnect"]);
+
+let socket = null;
+let online = false;
+let patches = [];
+let readingsPerPatch = 3;
+let state = null;
+let audio = null;
+
+const element = (id) => document.getElementById(id);
+const buttons = [...document.querySelectorAll("button[data-action]")];
+
+const updateSoundHint = () => {
+  element("sound-hint").hidden = audio !== null && audio.state === "running";
+};
+
+// Browsers keep a page silent until it is clicked.
+const unlockSound = async () => {
+  if (audio === null) {
+    audio = new AudioContext();
+    audio.addEventListener("statechange", updateSoundHint);
+  }
+  if (audio.state !== "running") {
+    await audio.resume();
+  }
+  updateSoundHint();
+};
+
+const playSound = (name) => {
+  if (audio === null || audio.state !== "running" || !(name in SOUNDS)) {
+    return;
+  }
+  let start = audio.currentTime;
+  for (const [frequency, milliseconds, loudness] of SOUNDS[name]) {
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+    oscillator.frequency.value = frequency;
+    gain.gain.value = loudness;
+    oscillator.connect(gain).connect(audio.destination);
+    oscillator.start(start);
+    oscillator.stop(start + milliseconds / 1000);
+    start += (milliseconds + SOUND_GAP_MS) / 1000;
+  }
+};
+
+const textColor = ([red, green, blue]) => {
+  const luminance = (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255;
+  return luminance > 0.5 ? "#0c1416" : "#ffffff";
+};
+
+const make = (tag, className, text = "") => {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+};
+
+const renderGrid = () => {
+  const cells = patches.map((patch, index) => {
+    const count = state ? state.counts[index] : 0;
+    const complete = count >= readingsPerPatch;
+    const active = state !== null && state.active === index;
+    const cell = make("div", active ? "patch active" : "patch");
+    cell.style.gridRow = patch.grid_row;
+    cell.style.gridColumn = patch.grid_column;
+    cell.style.background = `rgb(${patch.srgb.join(" ")})`;
+    cell.style.color = textColor(patch.srgb);
+    cell.setAttribute("role", "group");
+    cell.setAttribute(
+      "aria-label",
+      `${patch.number} ${patch.name}, ${count} of ${readingsPerPatch} readings${active ? ", current patch" : ""}`,
+    );
+    const head = make("div", "patch-head");
+    head.append(make("span", "patch-name", patch.name), make("span", "", `#${patch.number}`));
+    const foot = make("div", "patch-foot");
+    const dots = make("div", "dots");
+    for (let reading = 0; reading < readingsPerPatch; reading += 1) {
+      dots.append(make("span", reading < count ? "done" : ""));
+    }
+    foot.append(dots, make("span", "check", complete ? "✓" : ""));
+    cell.append(head, foot);
+    return cell;
+  });
+  element("grid").replaceChildren(...cells);
+};
+
+const render = () => {
+  element("status").className = `status ${online ? "live" : "offline"}`;
+  element("status-text").textContent = online ? "Connected" : "Page is not connected; trying again";
+  for (const button of buttons) {
+    const action = button.dataset.action;
+    const available = online && state !== null && state.actions.includes(action);
+    button.disabled = !available;
+    button.hidden = CHANGING_ACTIONS.has(action) && !available;
+    if (action === "start" && state !== null) {
+      button.textContent = state.phase === "completed" ? "Another run" : "Start capture";
+    }
+  }
+  if (state === null) {
+    return;
+  }
+  element("headline").textContent = state.headline;
+  element("detail").textContent = state.detail;
+  element("problem").textContent = state.error || "";
+  element("problem").hidden = !state.error;
+  element("output").textContent = state.output ? `Saving ${state.output}` : "";
+  element("output").hidden = !state.output;
+  document.title = `${state.headline} · Spotread logger`;
+  renderGrid();
+};
+
+const connect = () => {
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  socket = new WebSocket(`${protocol}//${location.host}/ws`);
+  socket.addEventListener("message", (event) => {
+    const message = JSON.parse(event.data);
+    online = true;
+    if (message.type === "sound") {
+      playSound(message.sound);
+      return;
+    }
+    if (message.type === "snapshot") {
+      patches = message.patches;
+      readingsPerPatch = message.readings_per_patch;
+    }
+    state = message.state;
+    render();
+  });
+  socket.addEventListener("close", () => {
+    online = false;
+    render();
+    window.setTimeout(connect, 2000);
+  });
+};
+
+for (const button of buttons) {
+  button.addEventListener("click", () => {
+    if (socket !== null && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: button.dataset.action }));
+    }
+    // The space bar should not press the same button again.
+    button.blur();
+  });
+}
+window.addEventListener("pointerdown", unlockSound);
+window.addEventListener("keydown", unlockSound);
+updateSoundHint();
+render();
+connect();
+</script>
+</body>
+</html>

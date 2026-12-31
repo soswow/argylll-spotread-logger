@@ -7,5 +7,8 @@ __pycache__/
 dist/
 build/
 *.csv
+colorchecker-capture-*.json
+*-spectrum.png
+!tests/data/*
 *.log
 .DS_Store

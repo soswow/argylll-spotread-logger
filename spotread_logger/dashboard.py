@@ -1,8 +1,10 @@
-"""Local page that shows the latest spotread measurement."""
+"""Local page that shows the latest spotread measurement, and the server the chart page uses."""
 
 import asyncio
+import json
 import socket
 import threading
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from spotread_logger.models import SpotReading, StatusDensity
 
 INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 DASHBOARD_HOST = "127.0.0.1"
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 WAITING_DETAIL = "Waiting for a measurement"
 
 # Spotread's spectral units. Reflectance samples are percents.
@@ -118,20 +121,50 @@ def reading_payload(reading: SpotReading) -> dict[str, object]:
     }
 
 
-class DashboardState:
-    """Latest reading and the browsers waiting for the next one."""
+class PageState:
+    """What a page shows, and the browsers waiting for the next change."""
 
-    def __init__(self, output_path: str) -> None:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._output_path = output_path
-        self._detail = WAITING_DETAIL
-        self._error: str | None = None
-        self._reading: dict[str, object] | None = None
         self.listeners: set[Listener] = set()
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+
+    def snapshot(self) -> dict[str, object]:
+        """The first message to a page that has just connected."""
+        raise NotImplementedError
+
+    def _submit(self, message: dict[str, object]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._broadcast, message)
+        except RuntimeError:
+            return
+
+    def _broadcast(self, message: dict[str, object]) -> None:
+        for listener_socket, queue in tuple(self.listeners):
+            try:
+                queue.put_nowait(message)
+            except asyncio.QueueFull:
+                # A slow page reconnects and receives a fresh snapshot.
+                asyncio.create_task(
+                    listener_socket.close(code=1013, message=b"Client too slow")
+                )
+
+
+class DashboardState(PageState):
+    """Latest reading and the browsers waiting for the next one."""
+
+    def __init__(self, output_path: str) -> None:
+        super().__init__()
+        self._output_path = output_path
+        self._detail = WAITING_DETAIL
+        self._error: str | None = None
+        self._reading: dict[str, object] | None = None
 
     def publish_reading(self, reading: SpotReading) -> None:
         payload = reading_payload(reading)
@@ -169,27 +202,10 @@ class DashboardState:
                 "reading": self._reading,
             }
 
-    def _submit(self, message: dict[str, object]) -> None:
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(self._broadcast, message)
-        except RuntimeError:
-            return
 
-    def _broadcast(self, message: dict[str, object]) -> None:
-        for listener_socket, queue in tuple(self.listeners):
-            try:
-                queue.put_nowait(message)
-            except asyncio.QueueFull:
-                # A slow page reconnects and receives a fresh snapshot.
-                asyncio.create_task(
-                    listener_socket.close(code=1013, message=b"Client too slow")
-                )
-
-
-STATE_KEY: web.AppKey[DashboardState] = web.AppKey("state")
+STATE_KEY: web.AppKey[PageState] = web.AppKey("state")
+PAGE_KEY: web.AppKey[Path] = web.AppKey("page")
+COMMAND_KEY: web.AppKey[Callable[[str], None] | None] = web.AppKey("command")
 
 
 def _close_socket(sock: socket.socket | None) -> None:
@@ -199,7 +215,7 @@ def _close_socket(sock: socket.socket | None) -> None:
         sock.close()
 
 
-async def _close_listeners(state: DashboardState) -> None:
+async def _close_listeners(state: PageState) -> None:
     sockets = [listener_socket for listener_socket, _queue in tuple(state.listeners)]
     if len(sockets) == 0:
         return
@@ -212,8 +228,18 @@ async def _close_listeners(state: DashboardState) -> None:
     )
 
 
-async def index(_request: web.Request) -> web.FileResponse:
-    return web.FileResponse(INDEX_PATH, headers={"Cache-Control": "no-store"})
+def _command_name(text: str) -> str | None:
+    """The page sends {"type": "start"} and the like. Anything else is dropped."""
+    try:
+        message = json.loads(text)
+    except ValueError:
+        return None
+    name = message.get("type") if isinstance(message, dict) else None
+    return name if isinstance(name, str) else None
+
+
+async def index(request: web.Request) -> web.FileResponse:
+    return web.FileResponse(request.app[PAGE_KEY], headers={"Cache-Control": "no-store"})
 
 
 async def websocket(request: web.Request) -> web.WebSocketResponse:
@@ -221,6 +247,10 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     expected_origin = f"{request.scheme}://{request.host}"
     if origin is not None and origin != expected_origin:
         raise web.HTTPForbidden(text="Origin does not match this server")
+    on_command = request.app[COMMAND_KEY]
+    # A page elsewhere can point its own name at 127.0.0.1 and pass the check above.
+    if on_command is not None and request.url.host not in LOCAL_HOSTS:
+        raise web.HTTPForbidden(text="Open this page as http://127.0.0.1")
     socket_response = web.WebSocketResponse(heartbeat=20, max_msg_size=4096)
     await socket_response.prepare(request)
     state = request.app[STATE_KEY]
@@ -241,6 +271,11 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
         async for incoming in socket_response:
             if incoming.type in {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.ERROR}:
                 break
+            if on_command is None or incoming.type != WSMsgType.TEXT:
+                continue
+            command = _command_name(incoming.data)
+            if command is not None:
+                on_command(command)
     finally:
         state.listeners.discard(listener)
         writer.cancel()
@@ -249,9 +284,15 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     return socket_response
 
 
-def create_app(state: DashboardState) -> web.Application:
+def create_app(
+    state: PageState,
+    page_path: Path = INDEX_PATH,
+    on_command: Callable[[str], None] | None = None,
+) -> web.Application:
     app = web.Application()
     app[STATE_KEY] = state
+    app[PAGE_KEY] = page_path
+    app[COMMAND_KEY] = on_command
     app.router.add_get("/", index)
     app.router.add_get("/ws", websocket)
 
@@ -262,17 +303,25 @@ def create_app(state: DashboardState) -> web.Application:
     return app
 
 
-class Dashboard:
-    """Page server for one logging session.
+class PageServer:
+    """Page server for one spotread session.
 
     The spotread session stays on the main thread so it can read the terminal
     and handle Ctrl-C. This server runs beside it and is updated from those callbacks.
     """
 
-    def __init__(self, port: int, output_path: str) -> None:
+    def __init__(
+        self,
+        port: int,
+        state: PageState,
+        page_path: Path = INDEX_PATH,
+        on_command: Callable[[str], None] | None = None,
+    ) -> None:
         self._port = port
         self.bound_port = port
-        self._state = DashboardState(output_path)
+        self._state = state
+        self._page_path = page_path
+        self._on_command = on_command
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
@@ -280,15 +329,6 @@ class Dashboard:
         self._started = threading.Event()
         self._start_error: BaseException | None = None
         self._closed = False
-
-    def publish_reading(self, reading: SpotReading) -> None:
-        self._state.publish_reading(reading)
-
-    def publish_status(self, detail: str) -> None:
-        self._state.publish_status(detail)
-
-    def publish_error(self, detail: str) -> None:
-        self._state.publish_error(detail)
 
     def start(self) -> None:
         """Listen before returning, so a taken port is reported before measuring."""
@@ -355,7 +395,8 @@ class Dashboard:
             return
         self.bound_port = int(listening.getsockname()[1])
         self._socket = listening
-        runner = web.AppRunner(create_app(self._state), access_log=None)
+        app = create_app(self._state, self._page_path, self._on_command)
+        runner = web.AppRunner(app, access_log=None)
         try:
             await runner.setup()
             await web.SockSite(runner, listening).start()
@@ -376,3 +417,20 @@ class Dashboard:
             await _close_listeners(self._state)
         finally:
             await runner.cleanup()
+
+
+class Dashboard(PageServer):
+    """The page of the latest logged reading."""
+
+    def __init__(self, port: int, output_path: str) -> None:
+        self._readings = DashboardState(output_path)
+        super().__init__(port, self._readings)
+
+    def publish_reading(self, reading: SpotReading) -> None:
+        self._readings.publish_reading(reading)
+
+    def publish_status(self, detail: str) -> None:
+        self._readings.publish_status(detail)
+
+    def publish_error(self, detail: str) -> None:
+        self._readings.publish_error(detail)

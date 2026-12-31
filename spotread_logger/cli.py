@@ -2,6 +2,8 @@ import argparse
 import math
 import sys
 
+from spotread_logger.chart_cli import CHART_COMMANDS, run_chart_command
+from spotread_logger.cli_arguments import DEFAULT_SERVE_PORT, parse_port
 from spotread_logger.csv_log import append_reading
 from spotread_logger.measurement_mode import (
     MEASUREMENT_MODE_CONFIGS,
@@ -73,19 +75,6 @@ def parse_interval(value: str) -> float:
     return seconds
 
 
-DEFAULT_SERVE_PORT = 8080
-
-
-def parse_port(value: str) -> int:
-    try:
-        port = int(value)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535") from error
-    if port < 1 or port > 65535:
-        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535")
-    return port
-
-
 def resolve_serve_port(serve: bool, port: int | None) -> int | None:
     """Port to bind, or None when the page stays off."""
     if port is not None and not serve:
@@ -103,6 +92,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Periodically take spotread readings and append them to a CSV file. "
             "--serve also opens a page of the latest reading."
+        ),
+        epilog=(
+            "Color chart: 'chart' measures a Spyder Checkr 24, 'chart-csv' exports a capture, "
+            "and 'chart-plot' plots one. Each has its own --help."
         ),
     )
     parser.add_argument(
@@ -155,6 +148,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(argv: list[str]) -> None:
+    if len(argv) > 0 and argv[0] in CHART_COMMANDS:
+        run_chart_command(argv)
+        return
     parser = build_parser()
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
